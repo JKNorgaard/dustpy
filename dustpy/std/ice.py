@@ -276,8 +276,8 @@ def rhs_generator(
     # Fortran's interior range 2..Nr-1 becomes 1..Nr-2 in Python.
     for ir in prange(1, Nr - 1):
         imax = 0
-        for mass_bin in range(Sigma_ice.shape[1]):
-            if Sigma_ice[ir, mass_bin] > SigmaFloor[ir, mass_bin]:
+        for mass_bin in range(Sigma_dust.shape[1]):
+            if Sigma_dust[ir, mass_bin] > SigmaFloor[ir, mass_bin]:
                 imax = mass_bin + 1
 
         for i in range(1, imax + 1):
