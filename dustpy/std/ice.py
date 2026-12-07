@@ -222,7 +222,7 @@ rhs_time = []
 
 
 @njit(cache=True, parallel=True)
-def rhs_generator(
+def rhs_generator_all(
     stick_ice,
     lf_ind,
     stick_ind_ice,
@@ -251,7 +251,7 @@ def rhs_generator(
     Rf : array-like, fragmentation radii for ice species
     Rs : array-like, sticking radii for ice species
     Sigma_dust : array-like, dust surface density
-    Sigma_ice : array-like, ice surface density
+    Sigma_ice : array-like, ice surface density (species, radius, mass)
     SigmaFloor : float, floor value for surface density
     dust_number : array-like, number density of dust grains
     Nr : int, number of radial grid points
@@ -273,8 +273,10 @@ def rhs_generator(
     # ce from Brauer et al. (2008), equation (A.6).
     ce = int(-1.0 / b * np.log10(1.0 - 10.0 ** (-b))) + 1
 
-    # Fortran's interior range 2..Nr-1 becomes 1..Nr-2 in Python.
-    for ir in prange(1, Nr - 1):
+    # Each worker accumulates all collisions for one species and interior radius.
+    for index in prange(Sigma_ice.shape[0] * (Nr - 2)):
+        x = index // (Nr - 2)
+        ir = 1 + index % (Nr - 2)
         imax = 0
         for mass_bin in range(Sigma_dust.shape[1]):
             if Sigma_dust[ir, mass_bin] > SigmaFloor[ir, mass_bin]:
@@ -316,77 +318,56 @@ def rhs_generator(
                         k = stick_ind_ice[l, jj, ii]
                         if k < 0:
                             continue
-                        rhs[ir, k] += (
+                        rhs[x, ir, k] += (
                             stick_ice[l, jj, ii]
                             * m[k]
                             * sticking_rate
-                            * Sigma_ice[ir, jj]
+                            * Sigma_ice[x, ir, jj]
                             / (m[ii] + m[jj])
                             * ni
                         )
 
                     if j <= jmax:
-                        rhs[ir, jj] += (
-                            sticking_rate * Sigma_ice[ir, jj] * d_term * ni
+                        rhs[x, ir, jj] += (
+                            sticking_rate * Sigma_ice[x, ir, jj] * d_term * ni
                         )
-                        rhs[ir, ii] += (
-                            Rs[ir, ii, jj] * Sigma_ice[ir, jj] * f_term * ni
+                        rhs[x, ir, ii] += (
+                            Rs[ir, ii, jj] * Sigma_ice[x, ir, jj] * f_term * ni
                         )
 
                 fragmentation_rate = Rf[ir, jj, ii]
                 if fragmentation_rate > 0.0:
-                    ratef = fragmentation_rate * Sigma_ice[ir, jj] * ni
-                    rhs[ir, :] += ratef * phi[lf_ind[jj, ii], :]
-                    rhs[ir, jj] -= ratef
+                    ratef = fragmentation_rate * Sigma_ice[x, ir, jj] * ni
+                    rhs[x, ir, :] += ratef * phi[lf_ind[jj, ii], :]
+                    rhs[x, ir, jj] -= ratef
 
     return rhs
 
 
-def assemble_rhs(sim, field):
-    """
-    Assembles the RHS = Σ_ice^i + (M * Σ_dust^(t+Δt) / m) * Δt for ice specie
+def rhs_generator(stick_ice, lf_ind, stick_ind_ice, m, phi, Rf, Rs,
+                  Sigma_dust, Sigma_ice, SigmaFloor, dust_number, Nr, Nm, rhs):
+    """Fill the collision RHS for a single tracer."""
+    rhs_generator_all(stick_ice, lf_ind, stick_ind_ice, m, phi, Rf, Rs,
+                      Sigma_dust, Sigma_ice[None, :, :], SigmaFloor,
+                      dust_number, Nr, Nm, rhs[None, :, :])
+    return rhs
 
-    Parameters
-    ----------
-    sim : Frame
-    field : Field, Parent field
 
-    Returns
-    -------
-    rhs : Right hand side of the matrix equation for ice specie
-
-    Notes
-    -----
-    Wall-clock timings accumulate in ``assemble_rhs_timings``. The
-    ``calls`` entry counts completed calls; all other entries are seconds.
-    The total excludes the counter bookkeeping and includes timer overhead.
-    """
-
+def assemble_rhs_all(sim, fields):
+    """Assemble one RHS per solid tracer, sharing the dust collision data."""
     t0 = time.perf_counter()
-
-    # Time step size
     dt = sim.t.prevstepsize
-
-    # Define the first term of the RHS
-    rhs1 = field.copy().ravel()
+    Sigma_ice = np.stack([np.asarray(field) for field in fields])
     t1 = time.perf_counter()
-
-    # Old dust sets the active collision bins; updated dust weights the RHS.
     Nr, Nm = int(sim.grid.Nr), int(sim.grid.Nm)
     coag = sim.dust.coagulation
     Sigma_dust = np.asarray(sim.dust._sigmaOld)
-    Sigma_ice = np.asarray(field)
     t2 = time.perf_counter()
-
     dust_number = np.asarray(sim.dust.Sigma / sim.grid.m[None, :])
     t3 = time.perf_counter()
-    #rhs2_f = ice_f.rhs_generator(coag.stick_ice, coag.lf_ind, coag.stick_ind_ice,
-    #    sim.grid.m, coag.phi, sim.dust._ice_Rf, sim.dust._ice_Rs,
-    #    Sigma_dust, Sigma_ice, sim.dust.SigmaFloor, dust_number, Nr, Nm,
-    #)
 
-    rhs2 = np.zeros((Nr, Nm), dtype=np.float64)
-    rhs_generator(
+    rhs2 = np.zeros(Sigma_ice.shape, dtype=np.float64)
+    rhs_generator_all(
         np.asarray(coag.stick_ice),
         np.asarray(coag.lf_ind),
         np.asarray(coag.stick_ind_ice),
@@ -403,16 +384,11 @@ def assemble_rhs(sim, field):
         rhs2,
     )
     t4 = time.perf_counter()
-    #print(f"rhs check: {np.abs(rhs2 - rhs2_f).max():.6e} (max abs difference)")
-    rhs2 = (rhs2 * dt).ravel()
+    rhs2 *= dt
     t5 = time.perf_counter()
 
-    # Assemble total RHS
-    # Load RHS boundary conditions
-    rhs = field._rhs.copy()
-
-    # Add the two RHS terms to the interior
-    rhs[Nm:-Nm] += rhs1[Nm:-Nm] + rhs2[Nm:-Nm]
+    rhs = np.stack([field._rhs for field in fields]).reshape(Sigma_ice.shape)
+    rhs[:, 1:-1] += Sigma_ice[:, 1:-1] + rhs2[:, 1:-1]
     t6 = time.perf_counter()
 
     timings = assemble_rhs_timings
@@ -428,8 +404,13 @@ def assemble_rhs(sim, field):
     ):
         timings[name] = timings.get(name, 0.0) + elapsed
     rhs_time.append(t4-t3)
-    #print(f"rhs: {t4-t3:.6f} s, total: {np.sum(rhs_time):.6f} s, calls: {timings['calls']}, avg: {np.sum(rhs_time)/timings['calls']:.6f} s")
-    return rhs 
+    return rhs.reshape(len(fields), Nr * Nm)
+
+
+def assemble_rhs(sim, field):
+    """Assemble the RHS for a single solid tracer."""
+    return assemble_rhs_all(sim, [field])[0]
+
 
 def _get_ice_solver(sim):
     """Build once and reuse across solid tracers in this transport step."""
@@ -457,3 +438,20 @@ def evolve_implicit(sim, field):
     rhs = assemble_rhs(sim, field)
 
     return solver.solve(np.asarray(rhs)).reshape(field.shape)
+
+
+def update_ices(sim):
+    """Advance volatile ices and optional refractory carbon in one transport solve."""
+    fields = [getattr(sim.volatiles, name).Sigmaice for name in sim.volatiles.names]
+    if hasattr(sim, 'refractory_carbon'):
+        fields.append(sim.refractory_carbon.Sigma)
+
+    solver = _get_ice_solver(sim)
+    for field in fields:
+        rhs_boundary(sim, field)
+
+    rhs = assemble_rhs_all(sim, fields)
+    Sigma_ice = solver.solve(rhs.T).T
+    for field, values in zip(fields, Sigma_ice):
+        field[...] = values.reshape(field.shape)
+        finalize_implicit(field)

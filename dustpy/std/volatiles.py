@@ -162,14 +162,20 @@ def add_volatiles(sim, volatiles, initial_distributions=None):
     # Add each volatile species to the simulation frame and set their updaters for transport
     for i, volatile_name in enumerate(volatiles):
         add_volatile(sim, volatile_name, initial_distributions[i])
-        getattr(sim.volatiles, volatile_name).updater = ['Sigmaice', 'Sigmavap']
 
     # Add volatile species to the updateorder
     sim.updater = ['star', 'grid', 'gas', 'dust', 'volatiles']
     # Set updateorder of volatile species 
-    sim.volatiles.updater = volatiles
-    # Set the diastole updater for the volatile species to finalize_volatiles, which applies chemistry and remapping after transport
-    sim.volatiles.updater.diastole = finalize_volatiles
+    sim.volatiles.updater = list(volatiles)
+    set_ice_updater(sim)
+
+
+def set_ice_updater(sim):
+    """Transport volatile ices and refractory carbon together before the vapors."""
+    for name in sim.volatiles.names:
+        getattr(sim.volatiles, name).updater = ['Sigmavap']
+    sim.volatiles.updater.systole = std.ice.update_ices
+    sim.volatiles.updater.diastole = finalize_transport
 
 
 def add_refractory_carbon(sim, initial_distribution=None, prefactor=4.e13,
@@ -222,18 +228,19 @@ def add_refractory_carbon(sim, initial_distribution=None, prefactor=4.e13,
 
 
 def finalize_volatiles(sim):
-    """Apply chemistry and remapping to the transported volatiles, and refractory carbon if it is present
-       then update the dust and gas properties changed by chemistry and remapping."""
+    """Finish transport for older dumps that still update one solid at a time."""
     try:
-        # If refractory carbon is present, calculate its transport
         if hasattr(sim, "refractory_carbon"):
             sim.refractory_carbon.Sigma.update()
-    finally:    
-        # Carbon is the last solid tracer to use this solver.
-        # Release it before chemistry and simulation output.
+    finally:
         sim.dust._ice_lu = None
 
-    # Apply chemistry, remapping, and update the dust and gas properties changed by chemistry and remapping
+    finalize_transport(sim)
+
+
+def finalize_transport(sim):
+    """Release the transport solver and apply chemistry and remapping."""
+    sim.dust._ice_lu = None
     chemistry_updater(sim)
     remap_updater(sim)
     refresh_after_chemistry(sim)
