@@ -11,7 +11,7 @@ import tempfile
 from time import perf_counter
 
 
-def measure(version, checkout, dump, output, steps):
+def measure(version, checkout, dump, output, steps, detailed=False, profile=None):
     import numpy as np
     from dustpy import readdump, std
     from numba import get_num_threads
@@ -34,14 +34,25 @@ def measure(version, checkout, dump, output, steps):
         sim.integrator.var += sim.t.prevstepsize
         sim.update()
 
-    for _ in range(3):
+    for _ in range(5 if detailed else 3):
         advance()
     timings = std.ice.assemble_rhs_timings
     timings.clear()
     dt = np.empty(steps)
     start = perf_counter()
+    samples = []
     for i in range(steps):
-        advance()
+        if detailed:
+            before_rhs = timings.get("total", 0.)
+            t0 = perf_counter()
+            sim.integrator.integrate()
+            sim.integrator.var += sim.t.prevstepsize
+            t1 = perf_counter()
+            sim.update()
+            t2 = perf_counter()
+            samples.append((t1 - t0, t2 - t1, timings["total"] - before_rhs))
+        else:
+            advance()
         dt[i] = sim.t.prevstepsize
     elapsed = perf_counter() - start
 
@@ -54,7 +65,17 @@ def measure(version, checkout, dump, output, steps):
         digest.update(np.asarray(field).tobytes())
     result = dict(step=elapsed / steps, rhs=timings["total"] / steps,
                   calls=calls, digest=digest.hexdigest(), threads=get_num_threads())
+    if detailed:
+        from numba import threading_layer
+        result.update(samples=samples, dt_seconds=dt.tolist(), threading_layer=threading_layer(),
+                      cpus=sorted(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else None)
     output.write_text(json.dumps(result))
+    if profile is not None:
+        import cProfile
+        profiler = cProfile.Profile()
+        for _ in range(3):
+            profiler.runcall(advance)
+        profiler.dump_stats(str(profile))
 
 
 def benchmark(root, dump):
@@ -108,6 +129,8 @@ def benchmark(root, dump):
 
 if __name__ == "__main__":
     if sys.argv[1] == "--worker":
-        measure(sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4]), Path(sys.argv[5]), int(sys.argv[6]))
+        measure(sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4]), Path(sys.argv[5]), int(sys.argv[6]),
+                detailed="--detailed" in sys.argv[7:],
+                profile=sys.argv[8] if len(sys.argv) > 8 else None)
     else:
         benchmark(Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve())
