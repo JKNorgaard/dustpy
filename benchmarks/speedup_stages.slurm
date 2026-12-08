@@ -5,7 +5,7 @@
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=8
 #SBATCH --hint=nomultithread
-#SBATCH --time=00:15:00
+#SBATCH --time=00:50:00
 #SBATCH --mem=8G
 #SBATCH --output=ice-stages-%j.out
 

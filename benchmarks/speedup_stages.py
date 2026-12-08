@@ -11,7 +11,8 @@ import sys
 import tempfile
 
 STAGES = ("baseline", "shared", "overlap")
-LABELS = ("Baseline", "Shared updater", "Shared + LU overlap")
+PAIRS = (("baseline", "shared"), ("shared", "overlap"), ("baseline", "overlap"))
+ROUNDS = 10
 THREADS = (1, 4, 8)
 STEPS = 12
 
@@ -23,16 +24,43 @@ def save_rows(path, rows):
         writer.writerows(rows)
 
 
-def summarize(rows, directory):
+def plot_gains(summary, threads, rounds, output):
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
+    fig, ax = plt.subplots(figsize=(7.1, 4.1), layout="constrained")
+    gains = {(s["reference"], s["candidate"], s["reference_threads"]): s for s in summary
+             if s["reference_threads"] == s["candidate_threads"]}
+    styles = (("Shared updater", "#5579A4", "o"), ("Adding LU overlap", "#B66727", "s"),
+              ("Both changes", "#006B63", "D"))
+    ax.axvline(0, color=".5", ls="--", lw=1)
+    for j, ((first, last), (label, color, marker)) in enumerate(zip(PAIRS, styles)):
+        for k, n in enumerate(threads):
+            row = gains[first, last, n]
+            y = len(threads)-1-k + (1-j)*.20
+            low, high = (100*(1-1/row[key]) for key in ("min_speedup", "max_speedup"))
+            ax.hlines(y, low, high, color=color, lw=1.6)
+            ax.plot(row["median_percent_time_saved"], y, marker, color=color,
+                    ms=6.5, label=label if k == 0 else None)
+    ax.set(yticks=range(len(threads)), yticklabels=[f"{n} core" if n == 1 else f"{n} cores"
+                                                   for n in reversed(threads)],
+           ylim=(-.5, len(threads)-.5), xlabel="Full-step wall time saved (%)")
+    ax.set_title(f"M1 simulation performance · {rounds} paired rounds", loc="left", pad=36)
+    ax.legend(loc="lower left", bbox_to_anchor=(0, 1), frameon=False, ncol=3, borderaxespad=0)
+    ax.grid(axis="x", alpha=.15)
+    ax.tick_params(axis="y", length=0)
+    ax.spines[["top", "right", "left"]].set_visible(False)
+    fig.savefig(output.with_suffix(".pdf"))
+    fig.savefig(output.with_suffix(".png"), dpi=210)
+    plt.close(fig)
+
+
+def summarize(rows, directory):
     rounds = sorted({int(row["round"]) for row in rows})
     threads = sorted({int(row["threads"]) for row in rows})
     times = {(int(r["round"]), r["stage"], int(r["threads"])): float(r["seconds_per_step"])
              for r in rows}
-    pairs = [("baseline", "shared"), ("shared", "overlap"), ("baseline", "overlap")]
     summary = []
 
     def compare(first, last, n, m):
@@ -42,38 +70,15 @@ def summarize(rows, directory):
                             median_percent_time_saved=median(100*(1-1/v) for v in values)))
         print(f"{first} ({n}) → {last} ({m}): {median(values):.3f}x "
               f"({min(values):.3f}–{max(values):.3f})")
-        return values
 
-    fig, (ax, bx) = plt.subplots(1, 2, figsize=(10, 4.3), layout="constrained")
-    colors = ("#345e93", "#008474", "#a14f21")
-    for j, (stage, label, color) in enumerate(zip(STAGES, LABELS, colors)):
-        x = [k + (j-1)*.09 for k in range(len(threads))]
-        values = [[times[i, stage, n] for i in rounds] for n in threads]
-        for pos, samples in zip(x, values):
-            ax.scatter([pos]*len(samples), samples, color=color, alpha=.45, s=14)
-        ax.plot(x, [median(v) for v in values], "o-", color=color, label=label, ms=5)
+    for stage in STAGES:
         for n, m in combinations(threads, 2):
             compare(stage, stage, n, m)
-    bx.axvline(1, color=".6", lw=1, ls="--")
-    for j, ((first, last), label, color) in enumerate(zip(
-            pairs, ("Shared updater only", "Add LU overlap", "Both vs. baseline"), colors)):
-        for k, n in enumerate(threads):
-            values = compare(first, last, n, n)
-            y = k + (j-1)*.18
-            bx.hlines(y, min(values), max(values), color=color)
-            bx.scatter(median(values), y, color=color, label=label if k == 0 else None)
+    for first, last in PAIRS:
+        for n in threads:
+            compare(first, last, n, n)
     save_rows(directory / "speedups.csv", summary)
-    ax.set(xticks=range(len(threads)), xticklabels=threads, xlabel="Numba threads",
-           ylabel="Wall time per full step (s)", title="Full-step timing")
-    bx.set(yticks=range(len(threads)), yticklabels=threads, ylabel="Numba threads",
-           xlabel="Paired speedup (×)", title="Optimization gains by thread count")
-    for axis in (ax, bx):
-        axis.spines[["top", "right"]].set_visible(False)
-        axis.legend(frameon=False, fontsize=8, loc="upper center", bbox_to_anchor=(.5, -.18))
-    fig.suptitle(f"M1 restart · {rows[0]['node']} · {len(rounds)} matched rounds")
-    fig.savefig(directory / "speedups.pdf")
-    fig.savefig(directory / "speedups.png", dpi=200)
-    plt.close(fig)
+    plot_gains(summary, threads, len(rounds), directory / "speedups")
 
 
 def benchmark(root, dump, directory):
@@ -82,7 +87,7 @@ def benchmark(root, dump, directory):
     reference = None
     with tempfile.TemporaryDirectory() as tmp:
         result = Path(tmp) / "worker.json"
-        for offset in range(3):
+        for offset in range(ROUNDS):
             i = offset + 1
             for k in range(3):
                 threads = THREADS[(k + offset) % 3]
@@ -92,7 +97,7 @@ def benchmark(root, dump, directory):
                     name = "dustpy-ice-baseline" if stage == "baseline" else "dustpy-parallel-ice"
                     checkout = root / name
                     python = root / "envs" / name / "bin/python"
-                    print(f"Round {i}/3 | {threads} threads | {stage}", flush=True)
+                    print(f"Round {i}/{ROUNDS} | {threads} threads | {stage}", flush=True)
                     subprocess.run([python, __file__, "--worker", checkout, dump, stage, result, str(threads)],
                                    env=dict(os.environ, NUMBA_NUM_THREADS=str(threads), OMP_NUM_THREADS=str(threads)),
                                    check=True)
