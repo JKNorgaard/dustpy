@@ -1,6 +1,6 @@
 '''Module containing standard functions for ice species.'''
 
-from dataclasses import field
+from weakref import WeakKeyDictionary
 
 import numpy as np
 from numba import njit, prange
@@ -412,22 +412,31 @@ def assemble_rhs(sim, field):
     return assemble_rhs_all(sim, [field])[0]
 
 
+# Trial factors live outside the frame so a dump between integrate() and update()
+# can be restored. A restored frame builds the same factors on first use.
+_trial_solvers = WeakKeyDictionary()
+
+
+def _factorize_ice(sim, dt):
+    J_coag = build_J_coag(sim)
+    J_ice = sim.dust._J_hyd + J_coag + sim.dust._J_boundary
+    A = sp.identity(J_ice.shape[0], format="csc") - dt * J_ice
+    return factorize(A)
+
+
 def _get_ice_solver(sim):
-    """Build once and reuse across solid tracers in this transport step."""
+    """Use factors for the accepted step, or build them on first use."""
     solver = getattr(sim.dust, "_ice_lu", None)
     if solver is None:
         dt = float(sim.t.prevstepsize)
-
-        J_coag = build_J_coag(sim)
-        J_ice = (sim.dust._J_hyd + J_coag + sim.dust._J_boundary)
-
-        A = sp.identity(J_ice.shape[0], format="csc") - dt * J_ice
-
-        solver = factorize(A)
-        
+        trial = _trial_solvers.pop(sim, None)
+        if trial is not None and trial[0] == dt:
+            solver = trial[1]
+        else:
+            solver = _factorize_ice(sim, dt)
         sim.dust._ice_lu = solver
-
     return solver
+
 
 def evolve_implicit(sim, field):
     """Advance one solid tracer using the shared transport matrix."""

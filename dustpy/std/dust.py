@@ -1,11 +1,13 @@
 '''Module containing standard functions for the dust.'''
 
+from concurrent.futures import ThreadPoolExecutor
+
 import dustpy.constants as c
 from dustpy.std import dust_f
 from dustpy.std._linear_solver import factorize
 
 import numpy as np
-from numba import njit, prange
+from numba import get_num_threads, njit, prange
 import scipy.sparse as sp
 
 from simframe.integration import Scheme
@@ -1028,6 +1030,15 @@ def _f_impl_1_direct(x0, Y0, dx, jac=None, rhs=None, *args, **kwargs):
     ---|---
        | 1
     """
+    from dustpy.std import ice
+
+    sim = Y0._owner
+    ice._trial_solvers.pop(sim, None)
+    volatiles = getattr(sim, "volatiles", None)
+    overlap = (jac is None and Y0 is sim.dust.Sigma and volatiles is not None
+               and volatiles.updater.systole._func is ice.update_ices
+               and getattr(volatiles, "parallel_factorization", True)
+               and get_num_threads() > 1)
     if jac is None:
         jac = Y0.jacobian(x0, dx)
     if rhs is None:
@@ -1043,8 +1054,17 @@ def _f_impl_1_direct(x0, Y0, dx, jac=None, rhs=None, *args, **kwargs):
 
     A = eye - dx * jac
 
-    A_LU = factorize(A)
-    Y1_ravel = A_LU.solve(rhs)
+    if overlap:
+        # Only the dust matrix goes to the worker. Ice matrix assembly reads
+        # the frozen dust state on the main thread and uses this trial's dx.
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            dust_lu = pool.submit(factorize, A)
+            ice_lu = ice._factorize_ice(sim, float(dx))
+            Y1_ravel = dust_lu.result().solve(rhs)
+        ice._trial_solvers[sim] = (float(dx), ice_lu)
+    else:
+        A_LU = factorize(A)
+        Y1_ravel = A_LU.solve(rhs)
 
     Y1 = Y1_ravel.reshape(Y0.shape)
 

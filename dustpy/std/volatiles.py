@@ -141,6 +141,7 @@ def add_volatiles(sim, volatiles, initial_distributions=None):
 
     sim.volatiles.names = tuple(volatiles)
     sim.volatiles.remapping = True
+    sim.volatiles.parallel_factorization = True
     sim.volatiles.chemistry_variable_radius = True
     sim.volatiles.chemistry_radius_tolerance = 0.01
 
