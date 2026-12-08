@@ -53,7 +53,8 @@ def profile_run(dump, stage, steps):
 
     if len(dust) != steps or len(ice) != steps:
         raise RuntimeError(f"Expected one dust and ice factorization per step, got {len(dust)}, {len(ice)}")
-    if any(on_main == overlap for _, _, on_main in dust):
+    expect_worker = overlap and get_num_threads() > 1
+    if any(on_main == expect_worker for _, _, on_main in dust):
         raise RuntimeError("The dust solver did not run on the expected thread")
 
     fields = [dt, sim.dust.Sigma, sim.gas.Sigma, sim.refractory_carbon.Sigma]
