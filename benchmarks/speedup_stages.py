@@ -5,7 +5,7 @@ import json
 import os
 from pathlib import Path
 import socket
-from statistics import median
+from statistics import mean, median
 import subprocess
 import sys
 import tempfile
@@ -39,13 +39,11 @@ def plot_gains(summary, threads, rounds, output):
         for k, n in enumerate(threads):
             row = gains[first, last, n]
             y = len(threads)-1-k + (1-j)*.20
-            low, high = (100*(1-1/row[key]) for key in ("min_speedup", "max_speedup"))
-            ax.hlines(y, low, high, color=color, lw=1.6)
-            ax.plot(row["median_percent_time_saved"], y, marker, color=color,
+            ax.plot(row["mean_percent_time_saved"], y, marker, color=color,
                     ms=6.5, label=label if k == 0 else None)
     ax.set(yticks=range(len(threads)), yticklabels=[f"{n} core" if n == 1 else f"{n} cores"
                                                    for n in reversed(threads)],
-           ylim=(-.5, len(threads)-.5), xlabel="Full-step wall time saved (%)")
+           ylim=(-.5, len(threads)-.5), xlabel="Mean full-step wall time saved (%)")
     ax.set_title(f"M1 simulation performance · {rounds} paired rounds", loc="left", pad=36)
     ax.legend(loc="lower left", bbox_to_anchor=(0, 1), frameon=False, ncol=3, borderaxespad=0)
     ax.grid(axis="x", alpha=.15)
@@ -65,9 +63,10 @@ def summarize(rows, directory):
 
     def compare(first, last, n, m):
         values = [times[i, first, n] / times[i, last, m] for i in rounds]
+        savings = [100*(1-1/v) for v in values]
         summary.append(dict(reference=first, candidate=last, reference_threads=n, candidate_threads=m,
                             median_speedup=median(values), min_speedup=min(values), max_speedup=max(values),
-                            median_percent_time_saved=median(100*(1-1/v) for v in values)))
+                            median_percent_time_saved=median(savings), mean_percent_time_saved=mean(savings)))
         print(f"{first} ({n}) → {last} ({m}): {median(values):.3f}x "
               f"({min(values):.3f}–{max(values):.3f})")
 
