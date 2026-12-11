@@ -1003,6 +1003,11 @@ def vrel_vertical_settling(sim):
     return dust_f.vrel_vertical_settling(sim.dust.H, sim.grid.OmegaK, sim.dust.St)
 
 
+def _solve_dust(A, rhs):
+    # Keep the SuperLU factors on the thread that created them.
+    return factorize(A).solve(rhs)
+
+
 def _f_impl_1_direct(x0, Y0, dx, jac=None, rhs=None, *args, **kwargs):
     """Implicit 1st-order integration scheme with direct matrix inversion
 
@@ -1055,12 +1060,12 @@ def _f_impl_1_direct(x0, Y0, dx, jac=None, rhs=None, *args, **kwargs):
     A = eye - dx * jac
 
     if overlap:
-        # Only the dust matrix goes to the worker. Ice matrix assembly reads
+        # The worker solves for dust while ice matrix assembly reads
         # the frozen dust state on the main thread and uses this trial's dx.
         with ThreadPoolExecutor(max_workers=1) as pool:
-            dust_lu = pool.submit(factorize, A)
+            dust_solution = pool.submit(_solve_dust, A, rhs)
             ice_lu = ice._factorize_ice(sim, float(dx))
-            Y1_ravel = dust_lu.result().solve(rhs)
+            Y1_ravel = dust_solution.result()
         ice._trial_solvers[sim] = (float(dx), ice_lu)
     else:
         A_LU = factorize(A)
